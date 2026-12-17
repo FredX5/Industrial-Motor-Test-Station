@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+
+# VS Code
+.vscode/
+
+# MPLAB X
+build/
+dist/
+nbproject/private/
+*.o
+*.elf
+*.map
+*.lst
+*.d
+*.sym
+
+# Operating System
+Thumbs.db
+.DS_Store
+
+# Motor test recordings
+Motor_Test_*.csv
