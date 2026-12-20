@@ -241,6 +241,9 @@ START:
 
     CALL MPU_INIT
 
+    BTFSC I2C_ERROR,0
+    CALL EMERGENCY_STOP
+
 ; ==========================================
 ; MAIN LOOP
 ; ==========================================
@@ -324,9 +327,15 @@ READ_SENSORS:
     MOVWF POT_VALUE
 
     ; MPU6050
+    ; MPU6050
 
     BTFSC MOTOR_STATE,3
     CALL MPU_INIT
+
+    ; Check initialization error
+
+    BTFSC I2C_ERROR,0
+    GOTO MPU_FAULT
 
     CALL MPU_READ
 
