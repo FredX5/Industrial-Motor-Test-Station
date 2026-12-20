@@ -43,6 +43,12 @@ son_veri = 0
 son_komut = 0
 baslangic = 0
 
+# Otomatik yeniden baglanma
+oto_baglan = False      # Kullanici baglanti istedi mi?
+son_port = None         # En son baglanilan COM port
+son_deneme = 0          # Son yeniden baglanma denemesi zamani
+DENEME_ARALIGI = 2.0    # Kac saniyede bir denensin
+
 kayit_dosyasi = None
 yazici = None
 
@@ -112,16 +118,20 @@ def gonder(komut, deger=0):
 # BAGLANTI
 # ==========================================
 
-def baglan():
+def baglan(port_adi=None):
 
     global port, hazir, son_veri
     global baslangic, calisiyor, kilit
     global yon_kilidi, yon
+    global oto_baglan, son_port
 
     if port is not None:
         return
 
-    if not port_sec.get():
+    if port_adi is None:
+        port_adi = port_sec.get()
+
+    if not port_adi:
 
         baglanti_label.config(
             text="Önce COM port seçin",
@@ -132,7 +142,7 @@ def baglan():
     try:
 
         port = serial.Serial(
-            port=port_sec.get(),
+            port=port_adi,
             baudrate=9600,
             bytesize=8,
             parity="N",
@@ -168,6 +178,9 @@ def baglan():
 
         gonder(0xA0)
 
+        oto_baglan = True
+        son_port = port_adi
+
     except (OSError, serial.SerialException) as hata:
 
         baglanti_kes()
@@ -178,10 +191,14 @@ def baglan():
         )
 
 
-def baglanti_kes():
+def baglanti_kes(manuel=False):
 
     global port, hazir, calisiyor
     global kilit, yon_kilidi
+    global oto_baglan
+
+    if manuel:
+        oto_baglan = False
 
     if port is not None:
 
@@ -210,7 +227,11 @@ def baglanti_kes():
     port_sec.config(state="readonly")
 
     baglanti_label.config(
-        text="BAĞLANTI YOK",
+        text=(
+            "Bağlantı koptu, yeniden bağlanılıyor..."
+            if oto_baglan
+            else "BAĞLANTI YOK"
+        ),
         fg=KIRMIZI
     )
 
@@ -598,9 +619,43 @@ def veri_oku():
 # ANA GUNCELLEME
 # ==========================================
 
+def yeniden_baglan():
+
+    mevcut = [
+        p.device
+        for p in serial.tools.list_ports.comports()
+    ]
+
+    if son_port in mevcut:
+
+        baglanti_label.config(
+            text=f"{son_port} bulundu, yeniden bağlanılıyor...",
+            fg=TURUNCU
+        )
+
+        baglan(son_port)
+
+    else:
+
+        baglanti_label.config(
+            text=f"{son_port} bekleniyor... Kabloyu kontrol edin",
+            fg=TURUNCU
+        )
+
+
 def guncelle():
 
-    global son_komut
+    global son_komut, son_deneme
+
+    simdi = time.monotonic()
+
+    if (
+        port is None
+        and oto_baglan
+        and simdi - son_deneme >= DENEME_ARALIGI
+    ):
+        son_deneme = simdi
+        yeniden_baglan()
 
     if port is not None:
 
@@ -696,7 +751,13 @@ def buton(panel, yazi, renk, komut, sutun):
 
 buton(ust, "TARA", "#475569", port_tara, 1)
 buton(ust, "BAĞLAN", "#2563eb", baglan, 2)
-buton(ust, "BAĞLANTIYI KES", "#475569", baglanti_kes, 3)
+buton(
+    ust,
+    "BAĞLANTIYI KES",
+    "#475569",
+    lambda: baglanti_kes(manuel=True),
+    3
+)
 
 baglanti_label = tk.Label(
     root,
@@ -996,7 +1057,7 @@ def grafik_guncelle():
 
 def kapat():
 
-    baglanti_kes()
+    baglanti_kes(manuel=True)
     root.destroy()
 
 
