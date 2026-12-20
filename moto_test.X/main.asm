@@ -1,882 +1,552 @@
-PROCESSOR 16F877
-#include <xc.inc>
+; ==============================================================================
+; ENDÜSTRİYEL DC MOTOR TEST VE TELEMETRİ İSTASYONU - PIC16F877 (PURE ASSEMBLY)
+; ==============================================================================
+; MCU       : PIC16F877 @ 20 MHz HS Kristal (Fcy = 5 MHz, 1 komut = 200 ns)
+; Derleyici : MPASM (MPLAB X IDE v5.35) | Programlayıcı: ZEPPP (LVP Açık)
+;
+; Donanım Pin Bağlantıları:
+;   RA0/AN0  (Pin 2)  : 10k Potansiyometre (Simüle Sıcaklık, 8-bit ADRESH)
+;   RB0/INT  (Pin 33) : Acil Stop Butonu (Aktif-Düşük, Düşen Kenar Kesmesi)
+;   RC2/CCP1 (Pin 17) : L298N ENA (5.0 kHz Donanımsal PWM)
+;   RC3/SCL  (Pin 18) : ADS1115 I2C Saat (50 kHz Master, 4.7k Pull-Up)
+;   RC4/SDA  (Pin 23) : ADS1115 I2C Veri (Adres: 0x48, Tek Uçlu AIN0-GND)
+;   RC6/TX   (Pin 25) : USB-UART RX (9600 bps, 8N1)
+;   RC7/RX   (Pin 26) : USB-UART TX (9600 bps, 8N1)
+;   RD0      (Pin 19) : L298N IN1 (Yön Kontrol 1)
+;   RD1      (Pin 20) : L298N IN2 (Yön Kontrol 2)
+;   RD2      (Pin 21) : Yeşil Durum LED'i (330 Ohm -> GND)
+;
+; UART Protokolü (9600 bps, 8N1):
+;   PIC -> PC : P=XX,V=XXXX,S=X<CR><LF>
+;   PC -> PIC : '0' Dur, '1' İleri, '2' Geri,
+;               '3' %40, '4' %70, '5' %98, 'R' Acil Stop Sıfırla
+; ==============================================================================
 
-; ==========================================
-; MOTOR TEST STATION
-; PIC16F877 - 20 MHz
-; PIC-AS
-; UART 9600 baud
-; ==========================================
+    LIST        P=16F877
+    #INCLUDE    <P16F877.INC>
 
-CONFIG FOSC = HS
-CONFIG WDTE = OFF
-CONFIG PWRTE = ON
-CONFIG BOREN = ON
-CONFIG LVP = OFF
-CONFIG CP = OFF
+    ; Config = 0x3FF2 (20MHz HS, WDT Kapalı, PWRTE Açık, BODEN Açık, LVP Açık)
+    __CONFIG    _HS_OSC & _WDT_OFF & _PWRTE_ON & _BODEN_ON & _LVP_ON & _CPD_OFF & _WRT_ENABLE_ON & _DEBUG_OFF & _CP_OFF
 
-; ==========================================
-; RAM VARIABLES
-; ==========================================
+; ==============================================================================
+; ORTAK RAM DEĞİŞKENLERİ (0x70 - 0x7E : Tüm Banklardan Erişilebilir)
+; ==============================================================================
+W_TEMP      EQU 0x70        ; ISR W register yedek
+STATUS_TEMP EQU 0x71        ; ISR STATUS register yedek
+SYS_FLAGS   EQU 0x72        ; Bit0: Acil Stop Kilidi, Bit1: Limit SW, Bit2: I2C Hata
+MOTOR_DIR   EQU 0x73        ; 0=Dur, 1=İleri, 2=Geri
+MOTOR_SPEED EQU 0x74        ; PWM Duty (0x64=%40, 0xAF=%70, 0xF5=%98)
+RX_CHAR     EQU 0x75        ; UART üzerinden gelen komut baytı
+POT_VAL     EQU 0x76        ; Dahili ADC okuması (ADRESH)
+ADS_HI      EQU 0x77        ; ADS1115 16-bit sonuç MSB (Hata: 0xEE)
+ADS_LO      EQU 0x78        ; ADS1115 16-bit sonuç LSB (Hata: 0xEE)
+I2C_TMP     EQU 0x79        ; I2C ve Hex dönüşüm geçici değişkeni
+DLY_LO      EQU 0x7A        ; Gecikme / Timeout alt sayaç
+DLY_HI      EQU 0x7B        ; Gecikme / Timeout üst sayaç
+LOOP_LO     EQU 0x7C        ; Telemetri periyot alt sayaç
+LOOP_HI     EQU 0x7D        ; Telemetri periyot üst sayaç
+HEX_BYTE    EQU 0x7E        ; UART'a hex yazdırılacak bayt
 
-MOTOR_STATE     EQU 0x20
-TEMP_VALUE      EQU 0x21
-POT_VALUE       EQU 0x22
-PWM_VALUE       EQU 0x23
-ACC_VALUE       EQU 0x24
+; ==============================================================================
+; RESET VEKTÖRÜ (0x0000)
+; ==============================================================================
+    ORG         0x0000
+    GOTO        MAIN
+    NOP
+    NOP
+    NOP
 
-RX_STEP         EQU 0x25
-RX_CMD          EQU 0x26
-RX_DATA         EQU 0x27
-RX_BYTE         EQU 0x28
-
-TX_CHECK        EQU 0x29
-TX_SAVE         EQU 0x2A
-
-TICK_COUNT      EQU 0x2B
-ADC_DELAY       EQU 0x2C
-LINK_TIMER      EQU 0x2D
-I2C_TIMEOUT     EQU 0x2E
-I2C_ERROR       EQU 0x2F
-
-MOTOR_DELAY     EQU 0x30
-
-W_TEMP          EQU 0x70
-STATUS_TEMP     EQU 0x71
-
-; MOTOR_STATE
-; Bit 0 = Running
-; Bit 1 = Reverse
-; Bit 2 = Emergency lock
-; Bit 3 = I2C fault
-; Bit 4 = RB0
-; Bit 5 = RB1
-; Bit 6 = Direction lock
-
-; ==========================================
-; RESET VECTOR
-; ==========================================
-
-PSECT resetVec,class=CODE,delta=2,abs
-
-ORG 0x0000
-    GOTO START
-
-; ==========================================
-; INTERRUPT VECTOR
-; ==========================================
-
-PSECT intVec,class=CODE,delta=2,abs
-
-ORG 0x0004
-
+; ==============================================================================
+; KESME VEKTÖRÜ (0x0004) - DONANIMSAL ACİL STOP (RB0/INT)
+; ==============================================================================
+    ORG         0x0004
 ISR:
-    MOVWF W_TEMP
+    MOVWF       W_TEMP          ; Context Saving: W kaydet
+    SWAPF       STATUS, W       ; STATUS'u Z bayrağını bozmadan al
+    MOVWF       STATUS_TEMP
+    BCF         STATUS, RP0     ; Bank 0 seç
+    BCF         STATUS, RP1
 
-    SWAPF STATUS,W
-    CLRF STATUS
-    MOVWF STATUS_TEMP
+    BTFSS       INTCON, INTF    ; Kesme RB0/INT kaynaklı mı?
+    GOTO        ISR_EXIT
 
-    BTFSS PIR1,0
-    GOTO ISR_EXIT
-
-    BCF PIR1,0
-    INCF TICK_COUNT,F
+    BCF         INTCON, INTF    ; INTF bayrağını temizle
+    CLRF        CCPR1L          ; PWM çıkışını anında %0 yap
+    CLRF        PORTD           ; L298N (IN1=0, IN2=0) ve Yeşil LED'i kapat
+    BSF         SYS_FLAGS, 0    ; Acil Stop kilidini (Bit 0) kilitle
 
 ISR_EXIT:
-
-    SWAPF STATUS_TEMP,W
-    MOVWF STATUS
-
-    SWAPF W_TEMP,F
-    SWAPF W_TEMP,W
-
+    SWAPF       STATUS_TEMP, W  ; Context Restore: STATUS geri yükle
+    MOVWF       STATUS
+    SWAPF       W_TEMP, F       ; W geri yükle
+    SWAPF       W_TEMP, W
     RETFIE
 
-; ==========================================
-; MAIN PROGRAM
-; ==========================================
+; ==============================================================================
+; ANA PROGRAM - ÇEVRE BİRİMLERİ BAŞLATMA
+; ==============================================================================
+MAIN:
+    ; --- BANK 1 AYARLARI ---
+    BSF         STATUS, RP0
+    BCF         STATUS, RP1
 
-PSECT mainCode,class=CODE,delta=2,abs
+    BSF         TRISA, 0        ; RA0 (AN0) analog giriş
+    BSF         TRISB, 0        ; RB0 (INT) Acil Stop giriş
+    BSF         TRISB, 1        ; RB1 giriş
+    MOVLW       0xD8            ; RC7(RX), RC6(TX), RC4(SDA), RC3(SCL) giriş; RC2(PWM) çıkış
+    MOVWF       TRISC
+    MOVLW       0xC0            ; RD0(IN1), RD1(IN2), RD2(LED) çıkış
+    MOVWF       TRISD
 
-ORG 0x0020
+    BCF         OPTION_REG, 6   ; INTEDG = 0 (RB0 düşen kenar kesmesi)
 
-START:
+    MOVLW       0x0E            ; ADFM=0 (sola dayalı), sadece AN0 analog, Vref=VDD/VSS
+    MOVWF       ADCON1
 
-    BANKSEL PORTD
+    MOVLW       0xF9            ; PR2 = 249 -> f_PWM = 20MHz / (4 * 4 * 250) = 5.0 kHz
+    MOVWF       PR2
 
-    CLRF PORTD
-    CLRF PORTC
-    CLRF CCPR1L
+    MOVLW       0x80            ; I2C standart hız (100k slew rate kapalı)
+    MOVWF       SSPSTAT
+    MOVLW       0x63            ; SSPADD = 99 -> f_SCL = 20MHz / (4 * 100) = 50 kHz
+    MOVWF       SSPADD
+    CLRF        SSPCON2
 
-    CLRF MOTOR_STATE
-    CLRF TEMP_VALUE
-    CLRF POT_VALUE
-    CLRF PWM_VALUE
-    CLRF ACC_VALUE
+    MOVLW       0x81            ; SPBRG = 129 (BRGH=1) -> 9615 bps (+%0.16 hata)
+    MOVWF       SPBRG
+    MOVLW       0x24            ; TXEN = 1, BRGH = 1, Asenkron mod
+    MOVWF       TXSTA
 
-    CLRF RX_STEP
-    CLRF RX_CMD
-    CLRF RX_DATA
+    ; --- BANK 0 AYARLARI ---
+    BCF         STATUS, RP0
 
-    CLRF TICK_COUNT
-    CLRF LINK_TIMER
-    CLRF MOTOR_DELAY
-    CLRF I2C_ERROR
+    MOVLW       0x90            ; SPEN = 1, CREN = 1 (UART Alıcı/Verici açık)
+    MOVWF       RCSTA
 
-; ==========================================
-; GPIO INITIALIZATION
-; ==========================================
+    MOVLW       0x81            ; ADC Açık, Fosc/32 (TAD = 1.6 us), Kanal AN0
+    MOVWF       ADCON0
 
-    BANKSEL TRISA
+    MOVLW       0x28            ; SSPEN = 1, I2C Master Modu
+    MOVWF       SSPCON
+    BCF         PIR1, SSPIF
+    BCF         PIR2, BCLIF
 
-    MOVLW 0xFF
-    MOVWF TRISA
+    CLRF        CCPR1L          ; Başlangıçta PWM %0 (Motor durur)
+    MOVLW       0x0C            ; CCP1 PWM modu
+    MOVWF       CCP1CON
+    MOVLW       0x05            ; Timer2 Açık, Prescaler 1:4
+    MOVWF       T2CON
 
-    MOVLW 0xFF
-    MOVWF TRISB
+    CLRF        PORTD           ; Çıkışları sıfırla
+    CLRF        SYS_FLAGS       ; Hata/Kilit bayraklarını temizle
+    CLRF        MOTOR_DIR       ; Başlangıç yönü: DUR
+    MOVLW       0xAF            ; Varsayılan hız: %70 (175/250)
+    MOVWF       MOTOR_SPEED
+    CLRF        LOOP_LO
+    MOVLW       0x04            ; İlk telemetri paketi hızlı gitsin
+    MOVWF       LOOP_HI
 
-    MOVLW 0xFB
-    MOVWF TRISC
+    CALL        DELAY_20MS      ; Güç ve I2C hattının oturması için bekle
 
-    MOVLW 0xFC
-    MOVWF TRISD
+    BCF         INTCON, INTF    ; Olası başlangıç kesme bayrağını temizle
+    BSF         INTCON, INTE    ; RB0/INT harici kesmesini aç
+    BSF         INTCON, GIE     ; Genel kesmeleri aç
 
-; ==========================================
-; ADC INITIALIZATION
-; ==========================================
-
-    BANKSEL ADCON1
-
-    CLRF ADCON1
-
-    BANKSEL ADCON0
-
-    MOVLW 0x81
-    MOVWF ADCON0
-
-; ==========================================
-; UART INITIALIZATION
-; 9600 BAUD - 20 MHz
-; ==========================================
-
-    BANKSEL SPBRG
-
-    MOVLW 0x81
-    MOVWF SPBRG
-
-    MOVLW 0x24
-    MOVWF TXSTA
-
-    BANKSEL RCSTA
-
-    MOVLW 0x90
-    MOVWF RCSTA
-
-; ==========================================
-; PWM INITIALIZATION
-; CCP1 - RC2
-; ==========================================
-
-    BANKSEL PR2
-
-    MOVLW 0xFF
-    MOVWF PR2
-
-    BANKSEL CCP1CON
-
-    MOVLW 0x0C
-    MOVWF CCP1CON
-
-    MOVLW 0x05
-    MOVWF T2CON
-
-    CLRF CCPR1L
-
-; ==========================================
-; I2C INITIALIZATION
-; MASTER - 100 kHz
-; ==========================================
-
-    BANKSEL SSPADD
-
-    MOVLW 0x31
-    MOVWF SSPADD
-
-    MOVLW 0x80
-    MOVWF SSPSTAT
-
-    CLRF SSPCON2
-
-    BANKSEL SSPCON
-
-    MOVLW 0x28
-    MOVWF SSPCON
-
-; ==========================================
-; TIMER1 INITIALIZATION
-; ==========================================
-
-    BANKSEL T1CON
-
-    CLRF TMR1H
-    CLRF TMR1L
-
-    MOVLW 0x01
-    MOVWF T1CON
-
-    BCF PIR1,0
-
-    BANKSEL PIE1
-    BSF PIE1,0
-
-    BANKSEL INTCON
-
-    BSF INTCON,6
-    BSF INTCON,7
-
-    BANKSEL PORTD
-
-    BSF MOTOR_STATE,3
-
-    CALL MPU_INIT
-
-    BTFSC I2C_ERROR,0
-    CALL EMERGENCY_STOP
-
-; ==========================================
-; MAIN LOOP
-; ==========================================
-
+; ==============================================================================
+; ANA DÖNGÜ - UART KOMUT OKUMA, MOTOR SÜRME & TELEMETRİ
+; ==============================================================================
 MAIN_LOOP:
+    BCF         STATUS, RP0     ; Bank 0 garanti et
+    BCF         STATUS, RP1
 
-    BANKSEL PORTD
+    ; --- UART Overrun (OERR) Hatası Kontrolü ve Kurtarma ---
+    BTFSS       RCSTA, OERR
+    GOTO        CHK_UART_RX
+    BCF         RCSTA, CREN     ; CREN kapat-aç yaparak OERR temizle
+    BSF         RCSTA, CREN
 
-    ; RB0 emergency NC switch
+CHK_UART_RX:
+    BTFSS       PIR1, RCIF      ; PC'den yeni komut baytı geldi mi?
+    GOTO        CHECK_SAFETY
 
-    BTFSC PORTB,0
-    CALL EMERGENCY_STOP
+    MOVF        RCREG, W        ; Gelen baytı oku
+    MOVWF       RX_CHAR
 
-    ; RB1 local stop button
+    ; Komut '0': Motor Dur
+    MOVF        RX_CHAR, W
+    XORLW       '0'
+    BTFSS       STATUS, Z
+    GOTO        CMD_CHK_1
+    CLRF        MOTOR_DIR
+    GOTO        CHECK_SAFETY
 
-    BTFSS PORTB,1
-    CALL EMERGENCY_STOP
+CMD_CHK_1:
+    ; Komut '1': İleri
+    MOVF        RX_CHAR, W
+    XORLW       '1'
+    BTFSS       STATUS, Z
+    GOTO        CMD_CHK_2
+    MOVLW       0x01
+    MOVWF       MOTOR_DIR
+    GOTO        CHECK_SAFETY
 
-    CALL UART_RECEIVE
+CMD_CHK_2:
+    ; Komut '2': Geri
+    MOVF        RX_CHAR, W
+    XORLW       '2'
+    BTFSS       STATUS, Z
+    GOTO        CMD_CHK_3
+    MOVLW       0x02
+    MOVWF       MOTOR_DIR
+    GOTO        CHECK_SAFETY
 
-    ; 8 Timer1 overflows
-    ; approximately 105 ms
+CMD_CHK_3:
+    ; Komut '3': Hız %40 (CCPR1L = 100 = 0x64)
+    MOVF        RX_CHAR, W
+    XORLW       '3'
+    BTFSS       STATUS, Z
+    GOTO        CMD_CHK_4
+    MOVLW       0x64
+    MOVWF       MOTOR_SPEED
+    GOTO        CHECK_SAFETY
 
-    BTFSS TICK_COUNT,3
-    GOTO MAIN_LOOP
+CMD_CHK_4:
+    ; Komut '4': Hız %70 (CCPR1L = 175 = 0xAF)
+    MOVF        RX_CHAR, W
+    XORLW       '4'
+    BTFSS       STATUS, Z
+    GOTO        CMD_CHK_5
+    MOVLW       0xAF
+    MOVWF       MOTOR_SPEED
+    GOTO        CHECK_SAFETY
 
-    BCF TICK_COUNT,3
+CMD_CHK_5:
+    ; Komut '5': Hız %98 (CCPR1L = 245 = 0xF5)
+    MOVF        RX_CHAR, W
+    XORLW       '5'
+    BTFSS       STATUS, Z
+    GOTO        CMD_CHK_R
+    MOVLW       0xF5
+    MOVWF       MOTOR_SPEED
+    GOTO        CHECK_SAFETY
 
-    ; Direction change delay
+CMD_CHK_R:
+    ; Komut 'R': Acil Stop Sıfırla (Sadece buton bırakılmışsa RB0=1)
+    MOVF        RX_CHAR, W
+    XORLW       'R'
+    BTFSS       STATUS, Z
+    GOTO        CHECK_SAFETY
+    BTFSC       PORTB, 0        ; Acil stop butonu bırakıldı mı? (HIGH)
+    BCF         SYS_FLAGS, 0    ; Acil stop kilidini kaldır
+    CLRF        MOTOR_DIR       ; Güvenlik için motoru DUR modunda bırak
 
-    MOVF MOTOR_DELAY,F
+; --- GÜVENLİK KONTROLÜ VE MOTOR ÇIKIŞ GÜNCELLEME ---
+CHECK_SAFETY:
+    BCF         SYS_FLAGS, 1    ; Limit switch devre dışı (Bit 1 hep 0)
+    NOP
+    NOP
 
-    BTFSS STATUS,2
-    DECF MOTOR_DELAY,F
+    BTFSC       SYS_FLAGS, 0    ; Acil Stop kilitli mi?
+    GOTO        MOTOR_FAULT_OFF
+    BTFSS       SYS_FLAGS, 1    ; (Yedek güvenlik kontrolü)
+    GOTO        UPDATE_MOTOR
 
-    ; Communication timeout
+MOTOR_FAULT_OFF:
+    CLRF        CCPR1L          ; PWM %0
+    CLRF        PORTD           ; Motor kapalı, Yeşil LED SÖNÜK
+    GOTO        TELEMETRY_TICK
 
-    MOVF LINK_TIMER,F
+UPDATE_MOTOR:
+    MOVF        MOTOR_DIR, W
+    XORLW       0x01            ; İleri mi?
+    BTFSS       STATUS, Z
+    GOTO        CHK_REV
+    MOVLW       0x05            ; RD0=1 (IN1), RD1=0 (IN2), RD2=1 (Yeşil LED AÇIK)
+    MOVWF       PORTD
+    MOVF        MOTOR_SPEED, W
+    GOTO        SET_PWM
 
-    BTFSC STATUS,2
-    GOTO READ_SENSORS
+CHK_REV:
+    MOVF        MOTOR_DIR, W
+    XORLW       0x02            ; Geri mi?
+    BTFSS       STATUS, Z
+    GOTO        SET_STOP
+    MOVLW       0x06            ; RD0=0 (IN1), RD1=1 (IN2), RD2=1 (Yeşil LED AÇIK)
+    MOVWF       PORTD
+    MOVF        MOTOR_SPEED, W
+    GOTO        SET_PWM
 
-    DECFSZ LINK_TIMER,F
-    GOTO READ_SENSORS
+SET_STOP:
+    MOVLW       0x04            ; RD0=0, RD1=0 (Motor Durur), RD2=1 (Yeşil LED AÇIK)
+    MOVWF       PORTD
+    MOVLW       0x00            ; PWM %0
 
-    CALL MOTOR_STOP
+SET_PWM:
+    MOVWF       CCPR1L
 
-    CLRF RX_STEP
+; --- TELEMETRİ ZAMANLAYICI (~360 ms periyot) ---
+TELEMETRY_TICK:
+    DECFSZ      LOOP_LO, F
+    GOTO        MAIN_LOOP
+    DECFSZ      LOOP_HI, F
+    GOTO        MAIN_LOOP
 
-; ==========================================
-; SENSOR READINGS
-; ==========================================
+    MOVLW       0xC0            ; Bir sonraki paket sayacını yükle
+    MOVWF       LOOP_HI
 
-READ_SENSORS:
-
-    ; LM35 - AN0
-
-    MOVLW 0x81
-    CALL ADC_READ
-    MOVWF TEMP_VALUE
-
-    ; Temperature protection
-    ; ADC value 31 = approx 60.5 C
-
-    SUBLW 0x1E
-
-    BTFSS STATUS,0
-    CALL EMERGENCY_STOP
-
-    ; Zero reading detection
-
-    MOVF TEMP_VALUE,F
-
-    BTFSC STATUS,2
-    CALL EMERGENCY_STOP
-
-    ; Potentiometer - AN1
-
-    MOVLW 0x89
-    CALL ADC_READ
-    MOVWF POT_VALUE
-
-    ; MPU6050
-    ; MPU6050
-
-    BTFSC MOTOR_STATE,3
-    CALL MPU_INIT
-
-    ; Check initialization error
-
-    BTFSC I2C_ERROR,0
-    GOTO MPU_FAULT
-
-    CALL MPU_READ
-
-    MOVF I2C_ERROR,F
-
-    BTFSS STATUS,2
-    GOTO MPU_FAULT
-
-    BCF MOTOR_STATE,3
-
-    GOTO SEND_TELEMETRY
-
-MPU_FAULT:
-
-    BSF MOTOR_STATE,3
-
-    CALL EMERGENCY_STOP
-
-; ==========================================
-; TELEMETRY PACKET
-; ==========================================
-
-SEND_TELEMETRY:
-
-    MOVLW 0x0F
-    ANDWF MOTOR_STATE,F
-
-    BTFSC PORTB,0
-    BSF MOTOR_STATE,4
-
-    BTFSC PORTB,1
-    BSF MOTOR_STATE,5
-
-    MOVF MOTOR_DELAY,F
-
-    BTFSS STATUS,2
-    BSF MOTOR_STATE,6
-
-    CLRF TX_CHECK
-
-    MOVLW 0x5A
-    CALL UART_SEND
-
-    MOVF MOTOR_STATE,W
-    CALL UART_SEND
-
-    MOVF TEMP_VALUE,W
-    CALL UART_SEND
-
-    MOVF POT_VALUE,W
-    CALL UART_SEND
-
-    MOVF ACC_VALUE,W
-    CALL UART_SEND
-
-    MOVF CCPR1L,W
-    CALL UART_SEND
-
-    MOVF TX_CHECK,W
-    CALL UART_SEND
-
-    GOTO MAIN_LOOP
-
-; ==========================================
-; ADC READ
-; ==========================================
-
-ADC_READ:
-
-    MOVWF ADCON0
-
-    MOVLW 0x28
-    MOVWF ADC_DELAY
-
+    ; 1) Dahili ADC Okuma (RA0/AN0 - Simüle Sıcaklık Potansiyometresi)
+    BSF         ADCON0, GO
 ADC_WAIT:
+    BTFSC       ADCON0, GO
+    GOTO        ADC_WAIT
+    MOVF        ADRESH, W
+    MOVWF       POT_VAL
 
-    DECFSZ ADC_DELAY,F
-    GOTO ADC_WAIT
+    ; 2) Harici 16-Bit ADS1115 Okuma (I2C - Tek Uçlu AIN0-GND)
+    CALL        ADS1115_READ
 
-    BSF ADCON0,2
+    ; 3) UART Telemetri Paketi Gönder: "P=XX,V=XXXX,S=X\r\n"
+    MOVLW       'P'
+    CALL        UART_TX_CHAR
+    MOVLW       '='
+    CALL        UART_TX_CHAR
+    MOVF        POT_VAL, W
+    CALL        UART_TX_HEX_BYTE
 
-ADC_BUSY:
+    MOVLW       ','
+    CALL        UART_TX_CHAR
+    MOVLW       'V'
+    CALL        UART_TX_CHAR
+    MOVLW       '='
+    CALL        UART_TX_CHAR
+    MOVF        ADS_HI, W
+    CALL        UART_TX_HEX_BYTE
+    MOVF        ADS_LO, W
+    CALL        UART_TX_HEX_BYTE
 
-    BTFSC ADCON0,2
-    GOTO ADC_BUSY
+    MOVLW       ','
+    CALL        UART_TX_CHAR
+    MOVLW       'S'
+    CALL        UART_TX_CHAR
+    MOVLW       '='
+    CALL        UART_TX_CHAR
+    MOVF        SYS_FLAGS, W
+    CALL        UART_TX_HEX_NIB
 
-    MOVF ADRESH,W
+    MOVLW       0x0D            ; CR (\r)
+    CALL        UART_TX_CHAR
+    MOVLW       0x0A            ; LF (\n)
+    CALL        UART_TX_CHAR
 
-    RETURN
+    GOTO        MAIN_LOOP
 
-; ==========================================
-; UART SEND
-; ==========================================
-
-UART_SEND:
-
-    XORWF TX_CHECK,F
-
-    MOVWF TX_SAVE
-
+; ==============================================================================
+; UART VERİ GÖNDERME VE ASCII-HEX DÖNÜŞÜM ALT PROGRAMLARI
+; ==============================================================================
+UART_TX_HEX_BYTE:
+    MOVWF       HEX_BYTE
+    SWAPF       HEX_BYTE, W     ; Önce üst 4 bit (High Nibble)
+    CALL        UART_TX_HEX_NIB
+    MOVF        HEX_BYTE, W     ; Sonra alt 4 bit (Low Nibble)
+UART_TX_HEX_NIB:
+    ANDLW       0x0F
+    MOVWF       I2C_TMP
+    SUBLW       0x09            ; 9'dan büyükse (A-F) +7 ekle
+    MOVF        I2C_TMP, W
+    BTFSS       STATUS, C
+    ADDLW       0x07
+    ADDLW       0x30            ; ASCII '0' offseti
+UART_TX_CHAR:
+    BCF         STATUS, RP0     ; Bank 0
+    BCF         STATUS, RP1
 UART_TX_WAIT:
-
-    CALL UART_RECEIVE
-
-    BTFSC PORTB,0
-    CALL EMERGENCY_STOP
-
-    BTFSS PORTB,1
-    CALL EMERGENCY_STOP
-
-    BTFSS PIR1,4
-    GOTO UART_TX_WAIT
-
-    MOVF TX_SAVE,W
-    MOVWF TXREG
-
+    BTFSS       PIR1, TXIF      ; TXREG boşalana kadar bekle
+    GOTO        UART_TX_WAIT
+    MOVWF       TXREG
     RETURN
 
-; ==========================================
-; UART RECEIVE
-; ==========================================
+; ==============================================================================
+; ADS1115 I2C OKUMA (Tek Uçlu AIN0-GND, ±4.096V PGA, 128 SPS, Single-Shot)
+; Adres: 0x48 (Yazma: 0x90, Okuma: 0x91) | Config Register: 0xC383
+; ==============================================================================
+ADS1115_READ:
+    BCF         SYS_FLAGS, 2    ; I2C hata bayrağını temizle
 
-UART_RECEIVE:
+    ; Adım 1: Config Register'a 0xC383 yaz (Tek seferlik AIN0-GND ölçüm başlat)
+    CALL        I2C_START
+    BTFSC       SYS_FLAGS, 2
+    GOTO        I2C_RESET_ERR
 
-    BTFSC RCSTA,1
-    GOTO UART_ERROR
+    MOVLW       0x90            ; ADS1115 Yazma Adresi (0x48 << 1)
+    CALL        I2C_WRITE
+    BTFSC       SYS_FLAGS, 2
+    GOTO        I2C_STOP_ERR
 
-    BTFSS PIR1,5
+    MOVLW       0x01            ; Pointer = 0x01 (Config Register)
+    CALL        I2C_WRITE
+    MOVLW       0xC3            ; MSB: OS=1, MUX=100 (AIN0-GND), PGA=001 (±4.096V), MODE=1
+    CALL        I2C_WRITE
+    MOVLW       0x83            ; LSB: DR=100 (128 SPS), Comparator kapalı
+    CALL        I2C_WRITE
+
+    CALL        I2C_STOP
+    BTFSC       SYS_FLAGS, 2
+    GOTO        I2C_RESET_ERR
+
+    ; Adım 2: Dönüşümün tamamlanması için ~20 ms bekle (128 SPS -> 7.8 ms min)
+    CALL        DELAY_20MS
+
+    ; Adım 3: Pointer'ı Conversion Register'a (0x00) çek
+    CALL        I2C_START
+    MOVLW       0x90
+    CALL        I2C_WRITE
+    BTFSC       SYS_FLAGS, 2
+    GOTO        I2C_STOP_ERR
+
+    MOVLW       0x00            ; Pointer = 0x00 (Conversion Register)
+    CALL        I2C_WRITE
+    CALL        I2C_STOP
+    BTFSC       SYS_FLAGS, 2
+    GOTO        I2C_RESET_ERR
+
+    ; Adım 4: 16-bit sonucu oku (MSB + ACK, LSB + NACK)
+    CALL        I2C_START
+    MOVLW       0x91            ; ADS1115 Okuma Adresi ((0x48 << 1) | 1)
+    CALL        I2C_WRITE
+    BTFSC       SYS_FLAGS, 2
+    GOTO        I2C_STOP_ERR
+
+    CALL        I2C_READ_ACK
+    MOVWF       ADS_HI
+    CALL        I2C_READ_NACK
+    MOVWF       ADS_LO
+
+    CALL        I2C_STOP
+    BTFSC       SYS_FLAGS, 2
+    GOTO        I2C_RESET_ERR
     RETURN
 
-    BTFSC RCSTA,2
-    GOTO UART_ERROR
-
-    MOVF RCREG,W
-    MOVWF RX_BYTE
-
-    MOVF RX_STEP,F
-
-    BTFSC STATUS,2
-    GOTO RX_FIRST
-
-    BTFSS RX_STEP,1
-    GOTO RX_SECOND
-
-    CLRF RX_STEP
-
-    ; Check XOR checksum
-
-    MOVF RX_CMD,W
-    XORWF RX_DATA,W
-    XORWF RX_BYTE,W
-
-    BTFSS STATUS,2
-    GOTO MOTOR_STOP
-
-    MOVLW 0x06
-    MOVWF LINK_TIMER
-
-    GOTO PROCESS_COMMAND
-
-RX_FIRST:
-
-    MOVLW 0xA0
-    SUBWF RX_BYTE,W
-
-    SUBLW 0x05
-
-    BTFSS STATUS,0
+; --- I2C Hata Kurtarma (Timeout / NACK Durumunda MSSP Sıfırla ve 0xEEEE Döndür) ---
+I2C_STOP_ERR:
+    CALL        I2C_STOP
+I2C_RESET_ERR:
+    BCF         STATUS, RP0
+    BCF         STATUS, RP1
+    CLRF        SSPCON          ; MSSP modülünü kapat
+    BCF         PIR2, BCLIF
+    BCF         PIR1, SSPIF
+    MOVLW       0x28            ; MSSP I2C Master modunu yeniden başlat
+    MOVWF       SSPCON
+    MOVLW       0xEE            ; Hata kodu: V=EEEE
+    MOVWF       ADS_HI
+    MOVWF       ADS_LO
     RETURN
 
-    MOVF RX_BYTE,W
-    MOVWF RX_CMD
-
-    INCF RX_STEP,F
-
+; ==============================================================================
+; DONANIMSAL MSSP I2C ALT PROGRAMLARI (TIMEOUT KORUMALI)
+; ==============================================================================
+I2C_WAIT:
+    BCF         STATUS, RP0
+    BCF         STATUS, RP1
+    MOVLW       0x32            ; Timeout sayacı
+    MOVWF       DLY_HI
+    CLRF        DLY_LO
+I2C_WAIT_LP:
+    BTFSC       PIR1, SSPIF     ; İşlem bitti mi?
+    GOTO        I2C_WAIT_OK
+    BTFSC       PIR2, BCLIF     ; Bus çakışması oldu mu?
+    GOTO        I2C_WAIT_ERR
+    DECFSZ      DLY_LO, F
+    GOTO        I2C_WAIT_LP
+    DECFSZ      DLY_HI, F
+    GOTO        I2C_WAIT_LP
+I2C_WAIT_ERR:
+    BSF         SYS_FLAGS, 2    ; I2C hata bayrağını kaldır
+    RETURN
+I2C_WAIT_OK:
+    BCF         PIR1, SSPIF
     RETURN
 
-RX_SECOND:
+I2C_START:
+    BCF         STATUS, RP0
+    BCF         PIR1, SSPIF
+    BCF         PIR2, BCLIF
+    BSF         STATUS, RP0     ; Bank 1
+    BSF         SSPCON2, SEN    ; START koşulu üret
+    GOTO        I2C_WAIT
 
-    MOVF RX_BYTE,W
-    MOVWF RX_DATA
-
-    INCF RX_STEP,F
-
+I2C_STOP:
+    BCF         STATUS, RP0
+    BCF         PIR1, SSPIF
+    BCF         PIR2, BCLIF
+    BSF         STATUS, RP0     ; Bank 1
+    BSF         SSPCON2, PEN    ; STOP koşulu üret
+    CALL        I2C_WAIT
+    ; Breadboard kapasitansı için ~100 us bus-free (t_BUF) beklemesi
+    MOVLW       0xA6            ; 166 * 3 * 0.2 us ≈ 100 us
+    MOVWF       DLY_LO
+I2C_STOP_DLY:
+    DECFSZ      DLY_LO, F
+    GOTO        I2C_STOP_DLY
     RETURN
-
-UART_ERROR:
-
-    BCF RCSTA,4
-
-    MOVF RCREG,W
-    MOVF RCREG,W
-
-    BSF RCSTA,4
-
-    CLRF RX_STEP
-
-    GOTO MOTOR_STOP
-
-; ==========================================
-; COMMAND PROCESSING
-; ==========================================
-
-PROCESS_COMMAND:
-
-    MOVF RX_CMD,W
-    XORLW 0xA0
-
-    BTFSC STATUS,2
-    GOTO MOTOR_STOP
-
-    MOVF RX_CMD,W
-    XORLW 0xA1
-
-    BTFSC STATUS,2
-    GOTO MOTOR_FORWARD
-
-    MOVF RX_CMD,W
-    XORLW 0xA2
-
-    BTFSC STATUS,2
-    GOTO MOTOR_REVERSE
-
-    MOVF RX_CMD,W
-    XORLW 0xA3
-
-    BTFSC STATUS,2
-    GOTO PWM_UPDATE
-
-    MOVF RX_CMD,W
-    XORLW 0xA4
-
-    BTFSC STATUS,2
-    GOTO EMERGENCY_STOP
-
-    MOVF RX_CMD,W
-    XORLW 0xA5
-
-    BTFSC STATUS,2
-    GOTO RESET_SYSTEM
-
-    RETURN
-
-; ==========================================
-; MOTOR FORWARD
-; ==========================================
-
-MOTOR_FORWARD:
-
-    MOVF MOTOR_STATE,W
-    ANDLW 0x0D
-
-    BTFSS STATUS,2
-    RETURN
-
-    MOVF MOTOR_DELAY,F
-
-    BTFSS STATUS,2
-    RETURN
-
-    BTFSC PORTB,0
-    GOTO EMERGENCY_STOP
-
-    BTFSS PORTB,1
-    GOTO EMERGENCY_STOP
-
-    MOVLW 0x01
-    MOVWF PORTD
-
-    BSF MOTOR_STATE,0
-    BCF MOTOR_STATE,1
-
-    GOTO PWM_UPDATE
-
-; ==========================================
-; MOTOR REVERSE
-; ==========================================
-
-MOTOR_REVERSE:
-
-    MOVF MOTOR_STATE,W
-    ANDLW 0x0D
-
-    BTFSS STATUS,2
-    RETURN
-
-    MOVF MOTOR_DELAY,F
-
-    BTFSS STATUS,2
-    RETURN
-
-    BTFSC PORTB,0
-    GOTO EMERGENCY_STOP
-
-    BTFSS PORTB,1
-    GOTO EMERGENCY_STOP
-
-    MOVLW 0x02
-    MOVWF PORTD
-
-    BSF MOTOR_STATE,0
-    BSF MOTOR_STATE,1
-
-    GOTO PWM_UPDATE
-
-; ==========================================
-; PWM SPEED CONTROL
-; ==========================================
-
-PWM_UPDATE:
-
-    BTFSS MOTOR_STATE,0
-    RETURN
-
-    MOVF RX_DATA,W
-
-    MOVWF PWM_VALUE
-    MOVWF CCPR1L
-
-    RETURN
-
-; ==========================================
-; EMERGENCY STOP
-; ==========================================
-
-EMERGENCY_STOP:
-
-    BSF MOTOR_STATE,2
-
-MOTOR_STOP:
-
-    CLRF CCPR1L
-    CLRF PWM_VALUE
-    CLRF PORTD
-
-    BTFSS MOTOR_STATE,0
-    RETURN
-
-    BCF MOTOR_STATE,0
-
-    MOVLW 0x0C
-    MOVWF MOTOR_DELAY
-
-    RETURN
-
-; ==========================================
-; RESET EMERGENCY LOCK
-; ==========================================
-
-RESET_SYSTEM:
-
-    CALL MOTOR_STOP
-
-    BTFSC PORTB,0
-    RETURN
-
-    BTFSS PORTB,1
-    RETURN
-
-    BTFSC MOTOR_STATE,3
-    RETURN
-
-    MOVF TEMP_VALUE,W
-
-    BTFSC STATUS,2
-    RETURN
-
-    SUBLW 0x1B
-
-    BTFSC STATUS,0
-    BCF MOTOR_STATE,2
-
-    RETURN
-
-; ==========================================
-; MPU6050 INITIALIZATION
-; ==========================================
-
-MPU_INIT:
-
-    CLRF I2C_ERROR
-
-    CALL BUS_START
-
-    MOVLW 0xD0
-    CALL I2C_WRITE
-
-    MOVLW 0x6B
-    CALL I2C_WRITE
-
-    MOVLW 0x01
-    CALL I2C_WRITE
-
-    CALL BUS_STOP
-
-    RETURN
-
-; ==========================================
-; MPU6050 X AXIS READ
-; ==========================================
-
-MPU_READ:
-
-    CLRF I2C_ERROR
-
-    CALL BUS_START
-
-    MOVLW 0xD0
-    CALL I2C_WRITE
-
-    MOVLW 0x3B
-    CALL I2C_WRITE
-
-    ; Repeated start
-
-    BCF PIR1,3
-
-    BANKSEL SSPCON2
-    BSF SSPCON2,1
-
-    BANKSEL PIR1
-
-    CALL I2C_WAIT
-
-    MOVLW 0xD1
-    CALL I2C_WRITE
-
-    ; Receive enable
-
-    BCF PIR1,3
-
-    BANKSEL SSPCON2
-    BSF SSPCON2,3
-
-    BANKSEL PIR1
-
-    CALL I2C_WAIT
-
-    MOVF SSPBUF,W
-    MOVWF ACC_VALUE
-
-    ; Send NACK
-
-    BCF PIR1,3
-
-    BANKSEL SSPCON2
-
-    BSF SSPCON2,5
-    BSF SSPCON2,4
-
-    BANKSEL PIR1
-
-    CALL I2C_WAIT
-
-    CALL BUS_STOP
-
-    RETURN
-
-; ==========================================
-; I2C START
-; ==========================================
-
-BUS_START:
-
-    BCF PIR1,3
-
-    BANKSEL SSPCON2
-
-    BSF SSPCON2,0
-
-    BANKSEL PIR1
-
-    CALL I2C_WAIT
-
-    RETURN
-
-; ==========================================
-; I2C STOP
-; ==========================================
-
-BUS_STOP:
-
-    BCF PIR1,3
-
-    BANKSEL SSPCON2
-
-    BSF SSPCON2,2
-
-    BANKSEL PIR1
-
-    CALL I2C_WAIT
-
-    RETURN
-
-; ==========================================
-; I2C WRITE
-; ==========================================
 
 I2C_WRITE:
-
-    BCF PIR1,3
-
-    MOVWF SSPBUF
-
-    CALL I2C_WAIT
-
-    BANKSEL SSPCON2
-
-    BTFSC SSPCON2,6
-    GOTO I2C_NACK
-
-    BANKSEL PIR1
-
+    MOVWF       I2C_TMP
+    BCF         STATUS, RP0
+    BCF         PIR1, SSPIF
+    BCF         PIR2, BCLIF
+    MOVF        I2C_TMP, W
+    MOVWF       SSPBUF          ; Baytı I2C hattına gönder
+    CALL        I2C_WAIT
+    BTFSC       SYS_FLAGS, 2
+    RETURN
+    BSF         STATUS, RP0     ; Bank 1
+    BTFSC       SSPCON2, ACKSTAT ; Slave ACK geldi mi? (0=ACK, 1=NACK)
+    BSF         SYS_FLAGS, 2    ; NACK ise hata işaretle
+    BCF         STATUS, RP0
     RETURN
 
-I2C_NACK:
-
-    BANKSEL PIR1
-
-    BSF I2C_ERROR,0
-
+I2C_READ_ACK:
+    CALL        I2C_READ_BYTE
+    BSF         STATUS, RP0
+    BCF         SSPCON2, ACKDT  ; ACK (0) hazırla
+    GOTO        I2C_SEND_ACK
+I2C_READ_NACK:
+    CALL        I2C_READ_BYTE
+    BSF         STATUS, RP0
+    BSF         SSPCON2, ACKDT  ; NACK (1) hazırla
+I2C_SEND_ACK:
+    BSF         SSPCON2, ACKEN  ; ACK/NACK saat darbesini gönder
+    CALL        I2C_WAIT
+    MOVF        I2C_TMP, W
     RETURN
 
-; ==========================================
-; I2C WAIT WITH TIMEOUT
-; ==========================================
-
-I2C_WAIT:
-
-    CLRF I2C_TIMEOUT
-
-I2C_WAIT_LOOP:
-
-    BTFSC PIR1,3
+I2C_READ_BYTE:
+    BCF         STATUS, RP0
+    BCF         PIR1, SSPIF
+    BCF         PIR2, BCLIF
+    BSF         STATUS, RP0
+    BSF         SSPCON2, RCEN   ; Alıcıyı aç
+    CALL        I2C_WAIT
+    MOVF        SSPBUF, W       ; Gelen baytı oku
+    MOVWF       I2C_TMP
     RETURN
 
-    DECFSZ I2C_TIMEOUT,F
-    GOTO I2C_WAIT_LOOP
-
-    BSF I2C_ERROR,0
-
+; ==============================================================================
+; ~20 ms GECİKME ALT PROGRAMI (@ 20 MHz, 1 komut = 200 ns)
+; 130 * 255 * 3 * 0.2 us ≈ 19.9 ms
+; ==============================================================================
+DELAY_20MS:
+    MOVLW       0x82            ; 130
+    MOVWF       DLY_HI
+DLY_OUTER:
+    MOVLW       0xFF            ; 255
+    MOVWF       DLY_LO
+DLY_INNER:
+    DECFSZ      DLY_LO, F
+    GOTO        DLY_INNER
+    DECFSZ      DLY_HI, F
+    GOTO        DLY_OUTER
     RETURN
 
-END
+    END
